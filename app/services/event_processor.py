@@ -93,6 +93,177 @@ def update_processing_status(
     )
 
 
+def process_gift_card_redemption(
+    cursor,
+    event_log_id,
+    store_id,
+    gift_card_id,
+    amount_minor,
+    is_offline,
+    booking_date
+):
+    cursor.execute(
+        """
+        SELECT
+            balance_minor,
+            offline_hard_limit_minor,
+            is_active
+        FROM gift_cards
+        WHERE gift_card_id = %s
+        FOR UPDATE
+        """,
+        (gift_card_id,)
+    )
+
+    card = cursor.fetchone()
+
+    if card is None or not card[2]:
+        update_processing_status(
+            cursor,
+            event_log_id,
+            "REJECTED",
+            booking_date,
+            "Gift card does not exist or is inactive"
+        )
+        return "REJECTED"
+
+    balance, hard_limit, is_active = card
+
+    cursor.execute(
+        """
+        SELECT
+            allocated_limit_minor,
+            redeemed_minor
+        FROM gift_card_store_limits
+        WHERE gift_card_id = %s
+          AND store_id = %s
+        FOR UPDATE
+        """,
+        (gift_card_id, store_id)
+    )
+
+    allocation = cursor.fetchone()
+
+    cursor.execute(
+        """
+        SELECT COALESCE(
+            SUM(allocated_limit_minor - redeemed_minor), 0
+        )
+        FROM gift_card_store_limits
+        WHERE gift_card_id = %s
+        """,
+        (gift_card_id,)
+    )
+
+    remaining_allocations = cursor.fetchone()[0]
+
+    if remaining_allocations > balance + hard_limit:
+        update_processing_status(
+            cursor,
+            event_log_id,
+            "REJECTED",
+            booking_date,
+            "Offline allocations exceed the configured hard limit"
+        )
+        return "REJECTED"
+
+    if is_offline:
+        if allocation is None:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "No offline allocation exists for this store"
+            )
+            return "REJECTED"
+
+        allocated_limit, redeemed = allocation
+
+        if redeemed + amount_minor > allocated_limit:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "Offline store allocation exceeded"
+            )
+            return "REJECTED"
+
+        redemption_mode = "OFFLINE"
+
+    else:
+        available_balance = max(
+            0,
+            balance - remaining_allocations
+        )
+
+        if amount_minor > available_balance:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "Insufficient available gift card balance"
+            )
+            return "REJECTED"
+
+        redemption_mode = "ONLINE"
+
+    new_balance = balance - amount_minor
+
+    cursor.execute(
+        """
+        UPDATE gift_cards
+        SET balance_minor = %s
+        WHERE gift_card_id = %s
+        """,
+        (new_balance, gift_card_id)
+    )
+
+    if is_offline:
+        cursor.execute(
+            """
+            UPDATE gift_card_store_limits
+            SET redeemed_minor = redeemed_minor + %s
+            WHERE gift_card_id = %s
+              AND store_id = %s
+            """,
+            (amount_minor, gift_card_id, store_id)
+        )
+
+    cursor.execute(
+        """
+        INSERT INTO gift_card_transactions (
+            event_log_id,
+            gift_card_id,
+            store_id,
+            amount_minor,
+            redemption_mode,
+            balance_after_minor
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (
+            event_log_id,
+            gift_card_id,
+            store_id,
+            amount_minor,
+            redemption_mode,
+            new_balance
+        )
+    )
+
+    update_processing_status(
+        cursor,
+        event_log_id,
+        "APPLIED",
+        booking_date
+    )
+
+    return "APPLIED"
+
+
 def process_event(cursor, event_log_id):
     cursor.execute(
         """
@@ -140,6 +311,8 @@ def process_event(cursor, event_log_id):
             e.terminal_id,
             e.event_type,
             e.amount_minor,
+            e.gift_card_id,
+            e.is_offline,
             e.occurred_at,
             e.reference_store_id,
             e.reference_terminal_id,
@@ -166,6 +339,8 @@ def process_event(cursor, event_log_id):
         terminal_id,
         event_type,
         amount_minor,
+        gift_card_id,
+        is_offline,
         occurred_at,
         reference_store_id,
         reference_terminal_id,
@@ -341,6 +516,17 @@ def process_event(cursor, event_log_id):
         )
 
         return "APPLIED"
+
+    if event_type == "GIFTCARD_REDEEM":
+        return process_gift_card_redemption(
+            cursor,
+            event_log_id,
+            store_id,
+            gift_card_id,
+            amount_minor,
+            is_offline,
+            booking_date
+        )
 
     update_processing_status(
         cursor,

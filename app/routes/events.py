@@ -65,6 +65,14 @@ def validate_event(event, index):
 
     event_type = event["event_type"]
 
+    is_offline = event.get("is_offline", False)
+
+    if not isinstance(is_offline, bool):
+        raise ValueError(f"Event at index {index} has an invalid is_offline value")
+
+    if event_type != "GIFTCARD_REDEEM" and is_offline:
+        raise ValueError(f"Event at index {index}: is_offline is only valid for gift card redemptions")
+
     if event_type not in ALLOWED_EVENT_TYPES:
         raise ValueError(f"Event at index {index} has an unsupported event_type")
 
@@ -147,7 +155,8 @@ def validate_event(event, index):
         "reference_event_id": event.get("reference_event_id"),
         "gift_card_id": event.get("gift_card_id"),
         "customer_id": event.get("customer_id"),
-        "payload": payload
+        "payload": payload,
+        "is_offline": is_offline,
     }
 
 
@@ -185,37 +194,39 @@ def ingest_event_batch():
 
     insert_query = """
         INSERT INTO event_log (
-            event_id,
-            store_id,
-            terminal_id,
-            event_type,
-            amount_minor,
-            points,
-            currency,
-            occurred_at,
-            reference_store_id,
-            reference_terminal_id,
-            reference_event_id,
-            gift_card_id,
-            customer_id,
-            payload
-        )
-        VALUES (
-            %(event_id)s,
-            %(store_id)s,
-            %(terminal_id)s,
-            %(event_type)s,
-            %(amount_minor)s,
-            %(points)s,
-            %(currency)s,
-            %(occurred_at)s,
-            %(reference_store_id)s,
-            %(reference_terminal_id)s,
-            %(reference_event_id)s,
-            %(gift_card_id)s,
-            %(customer_id)s,
-            %(payload)s
-        )
+    event_id,
+    store_id,
+    terminal_id,
+    event_type,
+    amount_minor,
+    points,
+    currency,
+    occurred_at,
+    reference_store_id,
+    reference_terminal_id,
+    reference_event_id,
+    gift_card_id,
+    is_offline,
+    customer_id,
+    payload
+)
+VALUES (
+    %(event_id)s,
+    %(store_id)s,
+    %(terminal_id)s,
+    %(event_type)s,
+    %(amount_minor)s,
+    %(points)s,
+    %(currency)s,
+    %(occurred_at)s,
+    %(reference_store_id)s,
+    %(reference_terminal_id)s,
+    %(reference_event_id)s,
+    %(gift_card_id)s,
+    %(is_offline)s,
+    %(customer_id)s,
+    %(payload)s
+)
         ON CONFLICT (store_id, terminal_id, event_id)
         DO NOTHING
         RETURNING event_log_id
