@@ -2,6 +2,8 @@ from flask import Flask, jsonify
 from app.db import get_db_connection
 from app.routes.events import events_bp
 from app.routes.processing import processing_bp
+from app.routes.day_close import day_close_bp
+
 
 
 def create_app():
@@ -9,6 +11,7 @@ def create_app():
 
     app.register_blueprint(events_bp)
     app.register_blueprint(processing_bp)
+    app.register_blueprint(day_close_bp)
 
     @app.route("/health", methods=["GET"])
     def health_check():

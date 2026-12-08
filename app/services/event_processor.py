@@ -96,6 +96,43 @@ def update_processing_status(
 def process_event(cursor, event_log_id):
     cursor.execute(
         """
+        SELECT store_id, reference_store_id
+        FROM event_log
+        WHERE event_log_id = %s
+        """,
+        (event_log_id,)
+    )
+
+    initial_event = cursor.fetchone()
+
+    if initial_event is None:
+        return "NOT_FOUND"
+
+    store_id, reference_store_id = initial_event
+
+    store_ids = {store_id}
+
+    if reference_store_id is not None:
+        store_ids.add(reference_store_id)
+
+    cursor.execute(
+        """
+        SELECT store_id
+        FROM stores
+        WHERE store_id = ANY(%s)
+        ORDER BY store_id
+        FOR UPDATE
+        """,
+        (list(store_ids),)
+    )
+
+    locked_stores = cursor.fetchall()
+
+    if len(locked_stores) != len(store_ids):
+        raise ValueError("Event references an unknown store")
+
+    cursor.execute(
+        """
         SELECT
             e.event_log_id,
             e.event_id,
@@ -335,12 +372,14 @@ def process_pending_events(limit=100):
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT event_log_id
-                FROM event_processing
-                WHERE processing_status = 'PENDING'
-                ORDER BY event_log_id
+                SELECT p.event_log_id
+                FROM event_processing p
+                JOIN event_log e
+                    ON e.event_log_id = p.event_log_id
+                WHERE p.processing_status = 'PENDING'
+                ORDER BY e.store_id, e.event_log_id
                 LIMIT %s
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF p SKIP LOCKED
                 """,
                 (limit,)
             )
