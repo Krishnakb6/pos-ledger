@@ -1,0 +1,31 @@
+
+from flask import Flask, jsonify
+from app.db import get_db_connection
+
+
+def create_app():
+    app = Flask(__name__)
+
+    @app.route("/health", methods=["GET"])
+    def health_check():
+        try:
+            connection = get_db_connection()
+
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
+
+            connection.close()
+
+            return jsonify({
+                "status": "healthy",
+                "database": "connected"
+            }), 200
+
+        except Exception:
+            return jsonify({
+                "status": "unhealthy",
+                "database": "disconnected"
+            }), 503
+
+    return app
