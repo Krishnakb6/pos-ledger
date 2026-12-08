@@ -1,0 +1,8 @@
+
+Flask
+psycopg[binary]
+python-dotenv
+gunicorn
+pytest
+pytest-cov
+requests
