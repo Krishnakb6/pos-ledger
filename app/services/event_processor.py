@@ -1,0 +1,357 @@
+
+from app.db import get_db_connection
+
+
+def get_business_date(cursor, event_log_id):
+    cursor.execute(
+        """
+        SELECT (
+            (e.occurred_at AT TIME ZONE s.timezone)
+            - INTERVAL '2 hours'
+        )::date
+        FROM event_log e
+        JOIN stores s ON s.store_id = e.store_id
+        WHERE e.event_log_id = %s
+        """,
+        (event_log_id,)
+    )
+
+    result = cursor.fetchone()
+
+    if result is None:
+        raise ValueError("Event or store not found")
+
+    return result[0]
+
+
+def get_booking_date(cursor, store_id, original_business_date):
+    cursor.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1
+            FROM store_day_closures
+            WHERE store_id = %s
+              AND business_date = %s
+        )
+        """,
+        (store_id, original_business_date)
+    )
+
+    is_closed = cursor.fetchone()[0]
+
+    if not is_closed:
+        return original_business_date, False
+
+    cursor.execute(
+        """
+        SELECT day::date
+        FROM generate_series(
+            %s::date + 1,
+            %s::date + 3650,
+            INTERVAL '1 day'
+        ) AS day
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM store_day_closures c
+            WHERE c.store_id = %s
+              AND c.business_date = day::date
+        )
+        ORDER BY day
+        LIMIT 1
+        """,
+        (original_business_date, original_business_date, store_id)
+    )
+
+    result = cursor.fetchone()
+
+    if result is None:
+        raise ValueError("Could not find an open business date")
+
+    return result[0], True
+
+
+def update_processing_status(
+    cursor,
+    event_log_id,
+    status,
+    business_date,
+    error=None
+):
+    cursor.execute(
+        """
+        UPDATE event_processing
+        SET processing_status = %s,
+            business_date = %s,
+            applied_at = CASE
+                WHEN %s = 'APPLIED' THEN NOW()
+                ELSE NULL
+            END,
+            error_message = %s
+        WHERE event_log_id = %s
+        """,
+        (status, business_date, status, error, event_log_id)
+    )
+
+
+def process_event(cursor, event_log_id):
+    cursor.execute(
+        """
+        SELECT
+            e.event_log_id,
+            e.event_id,
+            e.store_id,
+            e.terminal_id,
+            e.event_type,
+            e.amount_minor,
+            e.occurred_at,
+            e.reference_store_id,
+            e.reference_terminal_id,
+            e.reference_event_id,
+            p.processing_status
+        FROM event_log e
+        JOIN event_processing p
+            ON p.event_log_id = e.event_log_id
+        WHERE e.event_log_id = %s
+        FOR UPDATE OF p, e
+        """,
+        (event_log_id,)
+    )
+
+    event = cursor.fetchone()
+
+    if event is None:
+        return "NOT_FOUND"
+
+    (
+        event_log_id,
+        event_id,
+        store_id,
+        terminal_id,
+        event_type,
+        amount_minor,
+        occurred_at,
+        reference_store_id,
+        reference_terminal_id,
+        reference_event_id,
+        processing_status
+    ) = event
+
+    if processing_status in ("APPLIED", "REJECTED"):
+        return processing_status
+
+    original_business_date = get_business_date(
+        cursor, event_log_id
+    )
+
+    booking_date, is_adjustment = get_booking_date(
+        cursor,
+        store_id,
+        original_business_date
+    )
+
+    if event_type == "SALE":
+        cursor.execute(
+            """
+            INSERT INTO financial_entries (
+                event_log_id,
+                store_id,
+                business_date,
+                original_business_date,
+                is_adjustment,
+                entry_type,
+                amount_minor
+            )
+            VALUES (%s, %s, %s, %s, %s, 'SALE', %s)
+            ON CONFLICT (event_log_id) DO NOTHING
+            """,
+            (
+                event_log_id,
+                store_id,
+                booking_date,
+                original_business_date,
+                is_adjustment,
+                amount_minor
+            )
+        )
+
+        update_processing_status(
+            cursor,
+            event_log_id,
+            "APPLIED",
+            booking_date
+        )
+
+        cursor.execute(
+            """
+            SELECT e.event_log_id
+            FROM event_log e
+            JOIN event_processing p
+                ON p.event_log_id = e.event_log_id
+            WHERE e.event_type IN ('RETURN', 'VOID')
+              AND e.reference_store_id = %s
+              AND e.reference_terminal_id = %s
+              AND e.reference_event_id = %s
+              AND p.processing_status = 'PARKED'
+            ORDER BY e.occurred_at, e.event_log_id
+            """,
+            (store_id, terminal_id, event_id)
+        )
+
+        parked_events = cursor.fetchall()
+
+        for parked_event in parked_events:
+            process_event(cursor, parked_event[0])
+
+        return "APPLIED"
+
+    if event_type in ("RETURN", "VOID"):
+        cursor.execute(
+            """
+            SELECT
+                event_log_id,
+                event_type,
+                amount_minor
+            FROM event_log
+            WHERE store_id = %s
+              AND terminal_id = %s
+              AND event_id = %s
+            FOR UPDATE
+            """,
+            (
+                reference_store_id,
+                reference_terminal_id,
+                reference_event_id
+            )
+        )
+
+        sale = cursor.fetchone()
+
+        if sale is None:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "PARKED",
+                booking_date,
+                "Referenced sale has not arrived"
+            )
+            return "PARKED"
+
+        sale_log_id, sale_type, sale_amount = sale
+
+        if sale_type != "SALE":
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "Referenced event is not a sale"
+            )
+            return "REJECTED"
+
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(-amount_minor), 0)
+            FROM financial_entries
+            WHERE reference_event_log_id = %s
+            """,
+            (sale_log_id,)
+        )
+
+        already_reversed = cursor.fetchone()[0]
+        remaining_amount = sale_amount - already_reversed
+
+        if amount_minor > remaining_amount:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "Return or void exceeds the remaining sale amount"
+            )
+            return "REJECTED"
+
+        cursor.execute(
+            """
+            INSERT INTO financial_entries (
+                event_log_id,
+                store_id,
+                business_date,
+                original_business_date,
+                is_adjustment,
+                entry_type,
+                amount_minor,
+                reference_event_log_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                event_log_id,
+                store_id,
+                booking_date,
+                original_business_date,
+                is_adjustment,
+                event_type,
+                -amount_minor,
+                sale_log_id
+            )
+        )
+
+        update_processing_status(
+            cursor,
+            event_log_id,
+            "APPLIED",
+            booking_date
+        )
+
+        return "APPLIED"
+
+    update_processing_status(
+        cursor,
+        event_log_id,
+        "APPLIED",
+        booking_date
+    )
+
+    return "APPLIED"
+
+
+def process_pending_events(limit=100):
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit < 1
+        or limit > 1000
+    ):
+        raise ValueError("Limit must be between 1 and 1000")
+
+    results = {
+        "processed": 0,
+        "applied": 0,
+        "parked": 0,
+        "rejected": 0
+    }
+
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT event_log_id
+                FROM event_processing
+                WHERE processing_status = 'PENDING'
+                ORDER BY event_log_id
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED
+                """,
+                (limit,)
+            )
+
+            event_ids = cursor.fetchall()
+
+            for row in event_ids:
+                status = process_event(cursor, row[0])
+
+                if status in ("APPLIED", "PARKED", "REJECTED"):
+                    results["processed"] += 1
+                    results[status.lower()] += 1
+
+    return results
