@@ -1,4 +1,3 @@
-
 from app.db import get_db_connection
 
 
@@ -193,10 +192,7 @@ def process_gift_card_redemption(
         redemption_mode = "OFFLINE"
 
     else:
-        available_balance = max(
-            0,
-            balance - remaining_allocations
-        )
+        available_balance = max(0, balance - remaining_allocations)
 
         if amount_minor > available_balance:
             update_processing_status(
@@ -264,6 +260,93 @@ def process_gift_card_redemption(
     return "APPLIED"
 
 
+def process_loyalty_event(
+    cursor,
+    event_log_id,
+    store_id,
+    customer_id,
+    event_type,
+    points,
+    booking_date
+):
+    cursor.execute(
+        """
+        INSERT INTO loyalty_accounts (customer_id)
+        VALUES (%s)
+        ON CONFLICT (customer_id) DO NOTHING
+        """,
+        (customer_id,)
+    )
+
+    cursor.execute(
+        """
+        SELECT total_earned, total_burned
+        FROM loyalty_accounts
+        WHERE customer_id = %s
+        FOR UPDATE
+        """,
+        (customer_id,)
+    )
+
+    account = cursor.fetchone()
+
+    if account is None:
+        raise ValueError("Could not create or find loyalty account")
+
+    total_earned, total_burned = account
+
+    if event_type == "LOYALTY_EARN":
+        new_total_earned = total_earned + points
+        new_total_burned = total_burned
+    else:
+        new_total_earned = total_earned
+        new_total_burned = total_burned + points
+
+    balance_after = new_total_earned - new_total_burned
+
+    cursor.execute(
+        """
+        UPDATE loyalty_accounts
+        SET total_earned = %s,
+            total_burned = %s,
+            updated_at = NOW()
+        WHERE customer_id = %s
+        """,
+        (new_total_earned, new_total_burned, customer_id)
+    )
+
+    cursor.execute(
+        """
+        INSERT INTO loyalty_transactions (
+            event_log_id,
+            customer_id,
+            store_id,
+            event_type,
+            points,
+            balance_after
+        )
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (
+            event_log_id,
+            customer_id,
+            store_id,
+            event_type,
+            points,
+            balance_after
+        )
+    )
+
+    update_processing_status(
+        cursor,
+        event_log_id,
+        "APPLIED",
+        booking_date
+    )
+
+    return "APPLIED"
+
+
 def process_event(cursor, event_log_id):
     cursor.execute(
         """
@@ -311,6 +394,8 @@ def process_event(cursor, event_log_id):
             e.terminal_id,
             e.event_type,
             e.amount_minor,
+            e.points,
+            e.customer_id,
             e.gift_card_id,
             e.is_offline,
             e.occurred_at,
@@ -339,6 +424,8 @@ def process_event(cursor, event_log_id):
         terminal_id,
         event_type,
         amount_minor,
+        points,
+        customer_id,
         gift_card_id,
         is_offline,
         occurred_at,
@@ -528,14 +615,36 @@ def process_event(cursor, event_log_id):
             booking_date
         )
 
+    if event_type in ("LOYALTY_EARN", "LOYALTY_BURN"):
+        if not customer_id or points is None or points <= 0:
+            update_processing_status(
+                cursor,
+                event_log_id,
+                "REJECTED",
+                booking_date,
+                "A valid customer_id and positive points value are required"
+            )
+            return "REJECTED"
+
+        return process_loyalty_event(
+            cursor,
+            event_log_id,
+            store_id,
+            customer_id,
+            event_type,
+            points,
+            booking_date
+        )
+
     update_processing_status(
         cursor,
         event_log_id,
-        "APPLIED",
-        booking_date
+        "REJECTED",
+        booking_date,
+        "Unsupported event type"
     )
 
-    return "APPLIED"
+    return "REJECTED"
 
 
 def process_pending_events(limit=100):

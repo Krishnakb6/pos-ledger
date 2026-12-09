@@ -3,8 +3,7 @@ from app.db import get_db_connection
 from app.routes.events import events_bp
 from app.routes.processing import processing_bp
 from app.routes.day_close import day_close_bp
-
-
+from app.routes.reports import reports_bp
 
 def create_app():
     app = Flask(__name__)
@@ -12,6 +11,8 @@ def create_app():
     app.register_blueprint(events_bp)
     app.register_blueprint(processing_bp)
     app.register_blueprint(day_close_bp)
+    app.register_blueprint(reports_bp)
+
 
     @app.route("/health", methods=["GET"])
     def health_check():
